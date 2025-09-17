@@ -1,0 +1,352 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: VPC with NAT, Windows Jumpbox, Ubuntu Webmin DNS + Webmin, Apache Webserver, and Route53 Private Hosted Zone
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing KeyPair for SSH/RDP access
+  WindowsAMI:
+    Type: String
+    Default: ami-0f1f9d64 # Replace with latest Windows Server AMI in your region
+  UbuntuAMI:
+    Type: String
+    Default: ami-xxxxxxxx # Replace with latest Ubuntu 22.04 AMI in your region
+
+Resources:
+
+  # ---------------- VPC + Networking ----------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: DemoVPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: PublicSubnet
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [2, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet2
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP.AllocationId
+      SubnetId: !Ref PublicSubnet
+      Tags:
+        - Key: Name
+          Value: NATGW
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------- Security Groups ----------------
+  WindowsSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow RDP inbound
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: 0.0.0.0/0
+
+  LinuxSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow Linux traffic from Windows
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref WindowsSG
+        - IpProtocol: tcp
+          FromPort: 10000
+          ToPort: 10000
+          SourceSecurityGroupId: !Ref WindowsSG
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref WindowsSG
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref WindowsSG
+
+  # ---------------- EC2 Instances ----------------
+  WindowsInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      ImageId: !Ref WindowsAMI
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          SubnetId: !Ref PublicSubnet
+          GroupSet: [!Ref WindowsSG]
+      UserData:
+        Fn::Base64: !Sub |
+          <powershell>
+          # Get the main Ethernet interface
+          $ifIndex = (Get-NetAdapter | Where-Object {$_.Status -eq "Up"}).InterfaceIndex
+
+          # Set DNS to Webmin first, then AmazonProvidedDNS
+          Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses ("10.0.2.10","10.0.0.2")
+
+          # Verify DNS settings (logged to C:\dns-log.txt)
+          Get-DnsClientServerAddress | Out-File -FilePath C:\dns-log.txt
+          </powershell>
+      Tags:
+        - Key: Name
+          Value: WindowsJumpbox
+
+
+  WebminInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      ImageId: !Ref UbuntuAMI
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: false
+          DeviceIndex: 0
+          SubnetId: !Ref PrivateSubnet1
+          GroupSet: [!Ref LinuxSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y wget curl gnupg2 software-properties-common lsb-release
+
+          # Install Webmin
+          wget http://prdownloads.sourceforge.net/webadmin/webmin_2.111_all.deb
+          apt-get install -y perl libnet-ssleay-perl openssl libauthen-pam-perl \
+            libpam-runtime libio-pty-perl apt-show-versions python3
+          dpkg --install webmin_2.111_all.deb || apt-get -f install -y
+          systemctl enable webmin
+          systemctl restart webmin
+
+          # Install BIND
+          apt-get install -y bind9 bind9utils bind9-doc
+          cat <<EOF > /etc/bind/named.conf.options
+          options {
+              directory "/var/cache/bind";
+              recursion yes;
+              allow-recursion { any; };
+              forwarders { 8.8.8.8; 1.1.1.1; };
+              dnssec-validation auto;
+              listen-on { any; };
+              allow-query { any; };
+          };
+          EOF
+
+          cat <<EOF > /etc/bind/named.conf.local
+          zone "private.local" {
+              type master;
+              file "/etc/bind/db.private.local";
+          };
+          EOF
+
+          cat <<EOF > /etc/bind/db.private.local
+          $TTL    604800
+          @       IN      SOA     ns1.private.local. admin.private.local. (
+                                2         ; Serial
+                                604800    ; Refresh
+                                86400     ; Retry
+                                2419200   ; Expire
+                                604800 )  ; Negative Cache TTL
+          ;
+          @       IN      NS      ns1.private.local.
+          ns1     IN      A       10.0.2.10
+          webmin  IN      A       10.0.2.10
+          webserver IN   A       10.0.3.10
+          EOF
+
+          systemctl restart bind9
+          systemctl enable bind9
+          echo "nameserver 127.0.0.1" > /etc/resolv.conf
+      Tags:
+        - Key: Name
+          Value: WebminServer
+
+  WebServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      ImageId: !Ref UbuntuAMI
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: false
+          DeviceIndex: 0
+          SubnetId: !Ref PrivateSubnet2
+          GroupSet: [!Ref LinuxSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          echo "nameserver ${WebminInstance.PrivateIp}" > /etc/resolv.conf
+          echo "nameserver 8.8.8.8" >> /etc/resolv.conf
+
+          apt-get update -y
+          DEBIAN_FRONTEND=noninteractive apt-get install -y apache2 openssl
+
+          a2enmod ssl rewrite
+          mkdir -p /etc/apache2/ssl
+          openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+            -subj "/CN=webserver.private.local" \
+            -keyout /etc/apache2/ssl/apache-selfsigned.key \
+            -out /etc/apache2/ssl/apache-selfsigned.crt
+
+          cat > /etc/apache2/sites-available/ssl.conf <<EOF
+          <VirtualHost *:443>
+              DocumentRoot /var/www/html
+              SSLEngine on
+              SSLCertificateFile /etc/apache2/ssl/apache-selfsigned.crt
+              SSLCertificateKeyFile /etc/apache2/ssl/apache-selfsigned.key
+          </VirtualHost>
+          EOF
+
+          a2ensite ssl.conf
+          systemctl reload apache2
+
+          echo "<h1>Hello from WebServer over HTTP (80)</h1>" > /var/www/html/index.html
+          echo "<h1>Hello from WebServer over HTTPS (443)</h1>" > /var/www/html/index-ssl.html
+
+          cat > /var/www/html/.htaccess <<EOF
+          RewriteEngine On
+          RewriteCond %{SERVER_PORT} 443
+          RewriteRule ^index.html$ index-ssl.html [L]
+          EOF
+
+          systemctl enable apache2
+          systemctl restart apache2
+      Tags:
+        - Key: Name
+          Value: WebServer
+
+  # ---------------- Route53 Private Hosted Zone ----------------
+  PrivateHostedZone:
+    Type: AWS::Route53::HostedZone
+    Properties:
+      Name: private.local
+      VPCs:
+        - VPCId: !Ref VPC
+          VPCRegion: !Ref AWS::Region
+      HostedZoneConfig:
+        Comment: Private hosted zone for backup DNS
+
+  WebminRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PrivateHostedZone
+      Name: webmin.private.local
+      Type: A
+      TTL: 300
+      ResourceRecords: [!GetAtt WebminInstance.PrivateIp]
+
+  WebserverRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PrivateHostedZone
+      Name: webserver.private.local
+      Type: A
+      TTL: 300
+      ResourceRecords: [!GetAtt WebServerInstance.PrivateIp]
+
+Outputs:
+  WindowsPublicIP:
+    Value: !GetAtt WindowsInstance.PublicIp
+    Description: Public IP for RDP
+  WebminPrivateDNS:
+    Value: webmin.private.local
+  WebServerPrivateDNS:
+    Value: webserver.private.local
+  PrivateZoneID:
+    Value: !Ref PrivateHostedZone
+    Description: Route53 Private Hosted Zone ID
